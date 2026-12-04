@@ -1,0 +1,16 @@
+name: antigravity-subscription-directsdk
+manifest_version: 2
+version: "1.1.0"
+kind: model-provider
+description: "Run Hermes on an Antigravity / Gemini subscription via the official agy CLI (DirectSDK path). Combines persistent 1M-context multi-turn conversations with chunked history seeding, live thinking/reasoning streaming via SQLite sidechannel, true xhigh effort support, early 420/429 quota protection, native multimodal reads, and orphaned-worker cleanup."
+author: "ebreen (building on soyelmismo, JackALaing, neerazz)"
+license: MIT
+homepage: https://github.com/ebreen/hermes-antigravity
+platforms:
+  - linux
+  - macos
+  - windows
+requires_hermes: ">=0.21.4"
+external_dependencies:
+  - command: agy
+capabilities: []
