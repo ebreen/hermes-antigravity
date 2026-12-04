@@ -49,6 +49,23 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Detect when the model forgets to stop after emitting <tool_call> blocks
+# and begins hallucinating fake tool results or runaway trailing prose.
+_HALLUCINATED_TOOL_RESULT_RE = re.compile(
+    r"(?:^|\n)\s*(?:Tool\s+Result|tool_result|Tool\s+Output)\s*[:(\[]",
+    re.IGNORECASE,
+)
+_MAX_SUPPRESSED_TOOL_TAIL_CHARS = 256
+
+
+def _is_hallucinated_tool_tail(tail: str) -> bool:
+    stripped = tail.strip()
+    if not stripped:
+        return False
+    if _HALLUCINATED_TOOL_RESULT_RE.search(tail):
+        return True
+    return len(stripped) >= _MAX_SUPPRESSED_TOOL_TAIL_CHARS
+
 # agy's media pipeline attaches pixels THROUGH a native read: the model calls
 # read_file/view_file on the path referenced as [Image](path) and the CLI then
 # inlines the file as a media block into the turn. Blanket-neutralizing every
@@ -1013,7 +1030,32 @@ class AntigravityStream(Iterator[Any]):
         saw_result = False
         neutralized_tool_step = False
         neutralized_text = ""
+        hallucinated_tool_tail = False
+        suppressed_tail = ""
         success = False
+
+        def _record_suppressed_tail(piece: str) -> bool:
+            nonlocal suppressed_tail
+            if not piece:
+                return False
+            if len(suppressed_tail) < 2048:
+                suppressed_tail += piece[: 2048 - len(suppressed_tail)]
+            return _is_hallucinated_tool_tail(suppressed_tail)
+
+        def _drain_thinking(*, force: bool = False, close_after: bool = False) -> list[str]:
+            reader = self._thinking_reader
+            if reader is None or reader.closed or not self.conversation_id:
+                return []
+            if not force:
+                if has_content or has_tool_calls:
+                    return []
+                if time.monotonic() < self._thinking_next_poll:
+                    return []
+            self._thinking_next_poll = time.monotonic() + 0.1
+            deltas = reader.poll(self.conversation_id)
+            if close_after:
+                reader.close()
+            return deltas
         start_time = time.monotonic()
         # File mtimes are wall-clock epoch seconds; durations and deadlines
         # use the monotonic clock. Keep the two apart: passing a monotonic
@@ -1062,15 +1104,8 @@ class AntigravityStream(Iterator[Any]):
                 if self._early_error:
                     raise RuntimeError(f"Antigravity model error: {self._early_error}")
 
-                if (
-                    self._thinking_reader is not None
-                    and not self._thinking_reader.closed
-                    and self.conversation_id
-                    and time.monotonic() >= self._thinking_next_poll
-                ):
-                    self._thinking_next_poll = time.monotonic() + 0.1
-                    for thinking_delta in self._thinking_reader.poll(self.conversation_id):
-                        yield self._make_chunk(reasoning_content=thinking_delta)
+                for thinking_delta in _drain_thinking():
+                    yield self._make_chunk(reasoning_content=thinking_delta)
 
                 if line is None:
                     # Idle poll slice: no stdout yet; loop to service thinking
@@ -1185,6 +1220,9 @@ class AntigravityStream(Iterator[Any]):
 
                     text_delta = step.get("text_delta")
                     if text_delta:
+                        if not has_content and not has_tool_calls:
+                            for thinking_delta in _drain_thinking(force=True, close_after=True):
+                                yield self._make_chunk(reasoning_content=thinking_delta)
                         if not self.has_tools:
                             has_content = True
                             yield self._make_chunk(content=text_delta)
@@ -1211,15 +1249,22 @@ class AntigravityStream(Iterator[Any]):
                                             if not has_tool_calls:
                                                 has_content = True
                                                 yield self._make_chunk(content=block)
+                                            elif _record_suppressed_tail(block):
+                                                hallucinated_tool_tail = True
+                                                break
                                         else:
                                             if parsed_calls:
                                                 has_tool_calls = True
                                                 for call_delta in identify_calls(parsed_calls):
                                                     yield self._make_chunk(tool_calls=[call_delta])
-                                            if extra_text and not has_tool_calls:
-                                                md_state.advance(extra_text)
-                                                has_content = True
-                                                yield self._make_chunk(content=extra_text)
+                                            if extra_text:
+                                                if not has_tool_calls:
+                                                    md_state.advance(extra_text)
+                                                    has_content = True
+                                                    yield self._make_chunk(content=extra_text)
+                                                elif _record_suppressed_tail(extra_text):
+                                                    hallucinated_tool_tail = True
+                                                    break
                                     else:
                                         break
                                 else:
@@ -1231,6 +1276,9 @@ class AntigravityStream(Iterator[Any]):
                                             if not has_tool_calls:
                                                 has_content = True
                                                 yield self._make_chunk(content=safe_text)
+                                            elif _record_suppressed_tail(safe_text):
+                                                hallucinated_tool_tail = True
+                                                break
                                         text_buffer = text_buffer[idx:]
                                         in_tool_call = True
                                     else:
@@ -1244,6 +1292,9 @@ class AntigravityStream(Iterator[Any]):
                                                 if not has_tool_calls:
                                                     has_content = True
                                                     yield self._make_chunk(content=text_buffer)
+                                                elif _record_suppressed_tail(text_buffer):
+                                                    hallucinated_tool_tail = True
+                                                    break
                                                 text_buffer = ""
                                             else:
                                                 if safe_text:
@@ -1251,6 +1302,9 @@ class AntigravityStream(Iterator[Any]):
                                                     if not has_tool_calls:
                                                         has_content = True
                                                         yield self._make_chunk(content=safe_text)
+                                                    elif _record_suppressed_tail(safe_text):
+                                                        hallucinated_tool_tail = True
+                                                        break
                                                 text_buffer = text_buffer[-k:]
                                                 break
                                         else:
@@ -1258,9 +1312,24 @@ class AntigravityStream(Iterator[Any]):
                                             if not has_tool_calls:
                                                 has_content = True
                                                 yield self._make_chunk(content=text_buffer)
+                                            elif _record_suppressed_tail(text_buffer):
+                                                hallucinated_tool_tail = True
+                                                break
                                             text_buffer = ""
+                            if hallucinated_tool_tail:
+                                logger.warning(
+                                    "Antigravity model emitted trailing/hallucinated output after valid tool calls "
+                                    "(%d chars); aborting turn early to avoid stall and wasted quota.",
+                                    len(suppressed_tail.strip()),
+                                )
+                                stop_reason = "hallucinated trailing output after tool calls"
+                                text_buffer = ""
+                                self._stop_optional_readers()
+                                break
 
                 elif event_type == "result":
+                    for thinking_delta in _drain_thinking(force=True, close_after=True):
+                        yield self._make_chunk(reasoning_content=thinking_delta)
                     res = event.get("result", {})
                     if not self.conversation_id:
                         self.conversation_id = res.get("conversation_id", "")
@@ -1316,6 +1385,7 @@ class AntigravityStream(Iterator[Any]):
                 if last_stdout_at is not None
                 else ", no stdout received"
             )
+            aborted_cleanly = neutralized_tool_step or hallucinated_tool_tail
             # A stream that ends inside a <tool_call> frame was truncated.
             # The old flush then re-emitted the raw block as assistant text
             # and sealed the turn with finish_reason="stop", presenting a
@@ -1329,7 +1399,7 @@ class AntigravityStream(Iterator[Any]):
             # abort, not truncation, and never re-flushes buffered text.
             if (
                 self.has_tools
-                and not neutralized_tool_step
+                and not aborted_cleanly
                 and (
                     in_tool_call
                     or (text_buffer and _has_unfinished_tool_call_frame(text_buffer, md_state))
@@ -1344,7 +1414,7 @@ class AntigravityStream(Iterator[Any]):
             # rather than aborting the stream.
             if (
                 self.has_tools
-                and not neutralized_tool_step
+                and not aborted_cleanly
                 and text_buffer
                 and _has_unparseable_tool_call_frame(text_buffer, md_state)
             ):
@@ -1352,7 +1422,7 @@ class AntigravityStream(Iterator[Any]):
                     "Unparseable <tool_call> block at end of stream (%s); falling back to plain text",
                     stop_detail,
                 )
-            if text_buffer and not has_tool_calls and not neutralized_tool_step:
+            if text_buffer and not has_tool_calls and not aborted_cleanly:
                 if self.has_tools or "<tool_call>" in text_buffer:
                     parsed_calls, extra_text = _parse_tool_block(text_buffer, state=md_state)
                     if parsed_calls:
@@ -1370,10 +1440,13 @@ class AntigravityStream(Iterator[Any]):
                     yield self._make_chunk(content=text_buffer)
 
             if not self.is_worker:
-                try:
-                    self.proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
+                if hallucinated_tool_tail:
                     self.client._terminate_process(self.proc)
+                else:
+                    try:
+                        self.proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        self.client._terminate_process(self.proc)
 
                 stderr_out = self._get_stderr_tail()
                 # Raw poll(), NOT `poll() or 0`: a process that is still
@@ -1412,7 +1485,7 @@ class AntigravityStream(Iterator[Any]):
                 # produced nothing is the empty-result raise's job below,
                 # not this exit-code one. A real nonzero exit keeps the
                 # quota/exit-code raise's priority over the generic one.
-                if not neutralized_tool_step and not has_tool_calls and not has_content and returncode not in (None, 0):
+                if not aborted_cleanly and not has_tool_calls and not has_content and returncode not in (None, 0):
                     quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall, pid=_proc_pid(self.proc))
                     if quota_err:
                         raise RuntimeError(f"Antigravity model error: {quota_err}")
@@ -1437,7 +1510,7 @@ class AntigravityStream(Iterator[Any]):
                 # cannot be retracted -- Hermes aggregates a stream that
                 # raises mid-way, so failing the turn is the only honest
                 # outcome.
-                if not neutralized_tool_step and not success:
+                if not aborted_cleanly and not success:
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
@@ -1470,7 +1543,7 @@ class AntigravityStream(Iterator[Any]):
                     raise RuntimeError(f"Antigravity model error: {error_msg}")
 
                 worker_exit = self.proc.poll()
-                if not neutralized_tool_step and not has_tool_calls and not has_content and worker_exit not in (None, 0):
+                if not aborted_cleanly and not has_tool_calls and not has_content and worker_exit not in (None, 0):
                     quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall, pid=_proc_pid(self.proc))
                     if quota_err:
                         raise RuntimeError(f"Antigravity model error: {quota_err}")
@@ -1511,7 +1584,7 @@ class AntigravityStream(Iterator[Any]):
                 # cannot be retracted -- Hermes aggregates a stream that
                 # raises mid-way -- so the turn fails, and the finally's
                 # close() terminates the worker that broke it.
-                if not neutralized_tool_step and not success:
+                if not aborted_cleanly and not success:
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
@@ -1582,7 +1655,8 @@ class AntigravityStream(Iterator[Any]):
                 model=self.model,
                 usage=usage,
             )
-            self._finished = True
+            if not hallucinated_tool_tail:
+                self._finished = True
         except Exception:
             # A turn that already set success=True at its result event can
             # still fail afterwards: _early_error surfacing in the post-loop

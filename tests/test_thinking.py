@@ -238,3 +238,128 @@ def test_early_quota_error_detects_420_and_429(tmp_path: Path):
     log_file.write_text("2026-12-04 ERROR HTTP 429 Too Many Requests\n", encoding="utf-8")
     err = _check_early_quota_error(tmp_path, min_mtime=time.time() - 5.0)
     assert err is not None and "429" in err
+
+
+def test_hallucinated_tool_result_aborts_turn_early_and_preserves_valid_calls():
+    call_json = json.dumps({
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": "{\"command\": \"echo hi\"}"},
+    })
+    r_fd, w_fd = os.pipe()
+    r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+    w_file = os.fdopen(w_fd, "w", encoding="utf-8")
+
+    # Simulate agy emitting a valid tool call and then hallucinating a fake Tool Result
+    # while keeping stdout open (as if still generating 100KB of fake results).
+    def _fake_runaway():
+        w_file.write(json.dumps({"event": "init", "conversation_id": "c-runaway"}) + "\n")
+        w_file.write(json.dumps({"event": "step_update", "step_update": {"text_delta": f"<tool_call>{call_json}</tool_call>\n\n"}}) + "\n")
+        w_file.write(json.dumps({"event": "step_update", "step_update": {"text_delta": "Tool Result (call_1): fake output..."}}) + "\n")
+        w_file.flush()
+        # Stay open briefly; stream must abort immediately without waiting for EOF.
+        time.sleep(2.0)
+        try:
+            w_file.close()
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_fake_runaway, daemon=True)
+    t.start()
+
+    terminated = []
+    committed = []
+    history_updated = []
+    proc = _FakeProc(r_file, poll_val=None)
+    client = SimpleNamespace(
+        _isolated_gemini_dir=None,
+        _cancelled=False,
+        _worker_proc=proc,
+        _terminate_process=lambda p: terminated.append(p),
+        _terminate_worker=lambda: terminated.append(proc),
+        _note_worker_activity=lambda p: None,
+        _set_worker_conversation_id=lambda cid: None,
+        _on_worker_turn_success=lambda *a: committed.append(a),
+        _update_worker_history=lambda m: history_updated.append(m),
+        _active_processes=set(),
+        _lock=threading.RLock(),
+    )
+    stream = AntigravityStream(
+        proc=proc,
+        client=client,
+        model="gemini-4-neon-medium",
+        timeout=5.0,
+        tools=[{"type": "function", "function": {"name": "terminal"}}],
+        is_worker=True,
+    )
+    t0 = time.monotonic()
+    completion = collect_stream_completion(stream)
+    elapsed = time.monotonic() - t0
+    r_file.close()
+
+    assert elapsed < 1.5, f"Expected immediate early-abort, took {elapsed:.2f}s"
+    assert completion.choices[0].finish_reason == "tool_calls"
+    assert len(completion.choices[0].message.tool_calls) == 1
+    assert completion.choices[0].message.tool_calls[0].function.name == "terminal"
+    # Worker must be terminated and NOT committed/advanced so the hallucinated tail never enters history
+    assert terminated, "Expected worker process to be terminated on early-abort"
+    assert not committed, "Aborted turn must not commit persistent state"
+    assert not history_updated, "Aborted turn must not update worker history"
+
+
+def test_parallel_tool_calls_with_whitespace_do_not_trigger_early_abort():
+    c1 = json.dumps({"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}})
+    c2 = json.dumps({"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}})
+    lines = [
+        json.dumps({"event": "init", "conversation_id": "c-par"}) + "\n",
+        json.dumps({"event": "step_update", "step_update": {"text_delta": f"<tool_call>{c1}</tool_call>\n\n<tool_call>{c2}</tool_call>\n"}}) + "\n",
+        json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n",
+    ]
+    proc = _FakeProc(io.StringIO("".join(lines)), poll_val=0)
+    client = SimpleNamespace(_isolated_gemini_dir=None, _cancelled=False, _terminate_process=lambda p: None, _active_processes=set(), _lock=threading.RLock())
+    stream = AntigravityStream(
+        proc=proc,
+        client=client,
+        model="gemini-4-neon-medium",
+        timeout=5.0,
+        tools=[{"type": "function", "function": {"name": "read_file"}}],
+        is_worker=False,
+    )
+    completion = collect_stream_completion(stream)
+    assert completion.choices[0].finish_reason == "tool_calls"
+    assert len(completion.choices[0].message.tool_calls) == 2
+
+
+def test_thinking_flushes_before_first_text_and_closes_to_prevent_interleaving(tmp_path: Path):
+    conv_id = "flush-conv"
+    db_path = tmp_path / "conversations" / f"{conv_id}.db"
+    reader = ThinkingReader.before_request(tmp_path)
+    # Pre-populate DB immediately (simulating thinking finishing within <100ms before text_delta)
+    _create_conv_db(db_path, [(1, 15, _make_planner_payload(raw_thinking="Fast thought"))])
+
+    lines = [
+        json.dumps({"event": "init", "conversation_id": conv_id}) + "\n",
+        json.dumps({"event": "step_update", "step_update": {"text_delta": "Hello"}}) + "\n",
+        json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n",
+    ]
+    proc = _FakeProc(io.StringIO("".join(lines)), poll_val=0)
+    client = SimpleNamespace(_isolated_gemini_dir=None, _cancelled=False, _terminate_process=lambda p: None, _active_processes=set(), _lock=threading.RLock())
+    stream = AntigravityStream(
+        proc=proc,
+        client=client,
+        model="gemini-4-neon-medium",
+        timeout=5.0,
+        is_worker=False,
+        thinking_reader=reader,
+    )
+    chunks = list(stream)
+    kinds = []
+    for c in chunks:
+        for ch in c.choices:
+            if ch.delta.reasoning_content:
+                kinds.append(("reason", ch.delta.reasoning_content))
+            if ch.delta.content:
+                kinds.append(("content", ch.delta.content))
+    assert kinds == [("reason", "Fast thought"), ("content", "Hello")]
+    assert reader.closed
+
