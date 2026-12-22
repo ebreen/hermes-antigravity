@@ -24,15 +24,20 @@ logger = logging.getLogger(__name__)
 AGY_MARKER_BASE_URL = "agy://local"
 
 # Known OAuth token basenames. agy1.2 renamed the fallback file from
-# antigravity-oauth-token to jetski-standalone-oauth-token (issue #1),
-# so both must resolve. Order is new-first: an upgraded user (1.1 -> 1.2)
-# has BOTH files in the same directory, because 1.2 does not remove the
-# old one, and 1.2 reads only the new name — so when both coexist the new
-# name is authoritative. Resolving the stale legacy file there would
-# authenticate (size > 10) a token that agy 1.2 ignores. Legacy-only 1.1
-# users are unaffected: the new file simply does not exist and the scan
-# falls through to the legacy name.
-_TOKEN_FILENAMES = ("jetski-standalone-oauth-token", "antigravity-oauth-token")
+# antigravity-oauth-token to jetski-standalone-oauth-token (issue #1), and
+# agy1.6.2 moved to antigravity-oauth-token-unified, so all three must
+# resolve. Order is new-first: an upgraded user has several of these files
+# in the same directory, because agy does not remove the old ones, and agy
+# reads only its current name — so when they coexist the newest name is
+# authoritative. Resolving a stale older file there would authenticate
+# (size > 10) a token that the installed agy ignores. Legacy-only users are
+# unaffected: the newer files simply do not exist and the scan falls
+# through to the older names.
+_TOKEN_FILENAMES = (
+    "antigravity-oauth-token-unified",
+    "jetski-standalone-oauth-token",
+    "antigravity-oauth-token",
+)
 
 
 def _is_existing_file(path: str | Path) -> bool:
@@ -412,6 +417,49 @@ def resolve_real_token_path() -> Path | None:
     return None
 
 
+_UNIFIED_TOKEN_NAME = "antigravity-oauth-token-unified"
+_UNIFIED_SESSION_SUFFIX = "-session"
+
+
+def _ensure_unified_session_marker(isolated_gemini_dir: Path, real_token: Path) -> None:
+    """Mirror agy 1.6.2's unified-token session marker into the isolated home.
+
+    agy 1.6.2 only reads ``antigravity-oauth-token-unified`` when the companion
+    marker file ``antigravity-oauth-token-unified-session`` exists next to it
+    (strace of `agy login --status`: it stats the marker, then opens the token;
+    without the marker it falls back to the legacy ``antigravity-oauth-token``
+    and reports "not signed in" even though the unified token is present).
+    The marker is a 0-byte file agy creates at login, so mirror the real one
+    when it exists and otherwise create an empty 0600 file in the isolated
+    home. Only applies to the unified basename; older agy versions use other
+    names and need no marker.
+    """
+    if real_token.name != _UNIFIED_TOKEN_NAME:
+        return
+    real_marker = real_token.with_name(real_token.name + _UNIFIED_SESSION_SUFFIX)
+    isolated_marker = isolated_gemini_dir / (real_token.name + _UNIFIED_SESSION_SUFFIX)
+    try:
+        if isolated_marker.is_symlink():
+            if _is_existing_file(real_marker) and isolated_marker.resolve() == real_marker.resolve():
+                return
+            with contextlib.suppress(OSError):
+                isolated_marker.unlink()
+        if _is_existing_file(real_marker):
+            tmp_marker = isolated_marker.with_name(isolated_marker.name + ".sync.tmp")
+            try:
+                os.symlink(real_marker, tmp_marker)
+                os.replace(tmp_marker, isolated_marker)
+                return
+            except OSError:
+                with contextlib.suppress(OSError):
+                    tmp_marker.unlink()
+        if not isolated_marker.exists():
+            fd = os.open(isolated_marker, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+    except OSError:
+        return
+
+
 def sync_isolated_token(isolated_home: str | Path) -> bool:
     """Point the isolated home's oauth token at the REAL token, freshly.
 
@@ -420,27 +468,31 @@ def sync_isolated_token(isolated_home: str | Path) -> bool:
     worker spawned against a stale copy dies with "You are not logged into
     Antigravity" (observed 2026-11-11 in hermes_agy_* homes). A symlink
     follows the real file automatically, so this only relinks when the link
-    went stale or the layout fell back to a hardlink/copy.
+    went stale or the layout fell back to a hardlink/copy. Also ensures the
+    unified-token session marker (see _ensure_unified_session_marker).
     """
     real_token = resolve_real_token_path()
     if not real_token or not _is_existing_file(real_token):
         return False
-    isolated_token = (
-        Path(isolated_home) / ".gemini" / "antigravity-cli" / real_token.name
-    )
+    real_token = Path(real_token)
+    isolated_gemini_dir = Path(isolated_home) / ".gemini" / "antigravity-cli"
+    isolated_token = isolated_gemini_dir / real_token.name
     try:
         isolated_token.parent.mkdir(parents=True, exist_ok=True)
         if isolated_token.is_symlink():
-            if isolated_token.resolve() == Path(real_token).resolve():
+            if isolated_token.resolve() == real_token.resolve():
+                _ensure_unified_session_marker(isolated_gemini_dir, real_token)
                 return True
             with contextlib.suppress(OSError):
                 isolated_token.unlink()
-        elif isolated_token.exists() and isolated_token.resolve() == Path(real_token).resolve():
+        elif isolated_token.exists() and isolated_token.resolve() == real_token.resolve():
+            _ensure_unified_session_marker(isolated_gemini_dir, real_token)
             return True  # hardlink to the same inode: always current
         if isolated_token.is_file():
             # An agy refresh writes a NEW file at the real path, so a copy
             # lags behind; identical bytes need no rewrite.
-            if isolated_token.read_bytes() == Path(real_token).read_bytes():
+            if isolated_token.read_bytes() == real_token.read_bytes():
+                _ensure_unified_session_marker(isolated_gemini_dir, real_token)
                 return True
         tmp_link = isolated_token.with_name(isolated_token.name + ".sync.tmp")
         try:
@@ -451,6 +503,7 @@ def sync_isolated_token(isolated_home: str | Path) -> bool:
                 with contextlib.suppress(OSError):
                     tmp_link.unlink()
             shutil.copy2(real_token, isolated_token)
+        _ensure_unified_session_marker(isolated_gemini_dir, real_token)
         return True
     except OSError:
         return False
@@ -927,6 +980,7 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                 except OSError:
                     with contextlib.suppress(OSError):
                         shutil.copy2(real_token, isolated_token)
+        _ensure_unified_session_marker(isolated_gemini_dir, Path(real_token))
 
     _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir

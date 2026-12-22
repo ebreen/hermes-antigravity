@@ -25,6 +25,7 @@ from process import resolve_real_token_path, setup_isolated_home
 
 LEGACY_NAME = "antigravity-oauth-token"
 NEW_NAME = "jetski-standalone-oauth-token"
+UNIFIED_NAME = "antigravity-oauth-token-unified"
 _TOKEN_BODY = "token-content-123456"
 
 
@@ -77,7 +78,7 @@ class AuthFileCompatibilityTests(unittest.TestCase):
                 self.assertEqual(resolve_real_token_path(), token)
 
     def test_explicit_override_supports_both_names(self):
-        for name in (LEGACY_NAME, NEW_NAME):
+        for name in (LEGACY_NAME, NEW_NAME, UNIFIED_NAME):
             with self.subTest(name=name):
                 with tempfile.TemporaryDirectory() as config_dir, tempfile.TemporaryDirectory() as home:
                     token = _write_token(Path(config_dir) / name)
@@ -94,6 +95,78 @@ class AuthFileCompatibilityTests(unittest.TestCase):
             new_token = _write_token(base / NEW_NAME)
             with _scrubbed_env(HOME=tmp):
                 self.assertEqual(resolve_real_token_path(), new_token)
+
+    def test_unified_filename_resolves_in_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token = _write_token(Path(tmp) / ".gemini" / "antigravity-cli" / UNIFIED_NAME)
+            with _scrubbed_env(HOME=tmp):
+                self.assertEqual(resolve_real_token_path(), token)
+
+    def test_unified_wins_when_all_names_exist_in_home(self):
+        # agy 1.6.2 reads only antigravity-oauth-token-unified, so it must
+        # outrank the older names when several tokens coexist.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / ".gemini" / "antigravity-cli"
+            _write_token(base / LEGACY_NAME)
+            _write_token(base / NEW_NAME)
+            unified = _write_token(base / UNIFIED_NAME)
+            with _scrubbed_env(HOME=tmp):
+                self.assertEqual(resolve_real_token_path(), unified)
+
+    def test_isolated_home_preserves_unified_basename(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / UNIFIED_NAME)
+            with patch("process.resolve_real_token_path", return_value=src):
+                _, gemini_dir = setup_isolated_home(tmp)
+                self.assertTrue((gemini_dir / UNIFIED_NAME).exists())
+                self.assertFalse((gemini_dir / NEW_NAME).exists())
+                self.assertFalse((gemini_dir / LEGACY_NAME).exists())
+
+    def test_isolated_home_mirrors_unified_session_marker(self):
+        # agy 1.6.2 reads the unified token only when its -session marker
+        # exists next to it; without it the child reports "not signed in".
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / UNIFIED_NAME)
+            real_marker = Path(src_dir) / (UNIFIED_NAME + "-session")
+            real_marker.write_text("", encoding="utf-8")
+            with patch("process.resolve_real_token_path", return_value=src):
+                _, gemini_dir = setup_isolated_home(tmp)
+                marker = gemini_dir / (UNIFIED_NAME + "-session")
+                self.assertTrue(marker.exists())
+                self.assertEqual(marker.resolve(), real_marker.resolve())
+
+    def test_isolated_home_creates_empty_marker_when_real_absent(self):
+        # A login that left no marker still gets an isolated marker file
+        # (0-byte, 0600) so agy 1.6.2 does not fall back to the legacy name.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / UNIFIED_NAME)
+            with patch("process.resolve_real_token_path", return_value=src):
+                _, gemini_dir = setup_isolated_home(tmp)
+                marker = gemini_dir / (UNIFIED_NAME + "-session")
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.stat().st_size, 0)
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+
+    def test_isolated_home_creates_no_marker_for_legacy_names(self):
+        for name in (LEGACY_NAME, NEW_NAME):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+                    src = _write_token(Path(src_dir) / name)
+                    with patch("process.resolve_real_token_path", return_value=src):
+                        _, gemini_dir = setup_isolated_home(tmp)
+                        self.assertFalse((gemini_dir / (name + "-session")).exists())
+                        self.assertFalse((gemini_dir / (UNIFIED_NAME + "-session")).exists())
+
+    def test_sync_isolated_token_creates_unified_marker(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / UNIFIED_NAME)
+            real_marker = Path(src_dir) / (UNIFIED_NAME + "-session")
+            real_marker.write_text("", encoding="utf-8")
+            with patch("process.resolve_real_token_path", return_value=src):
+                self.assertTrue(process.sync_isolated_token(tmp))
+                marker = Path(tmp) / ".gemini" / "antigravity-cli" / (UNIFIED_NAME + "-session")
+                self.assertTrue(marker.exists())
+                self.assertEqual(marker.resolve(), real_marker.resolve())
 
     def test_new_wins_when_both_exist_in_override(self):
         with tempfile.TemporaryDirectory() as config_dir, tempfile.TemporaryDirectory() as home:
