@@ -618,14 +618,36 @@ class PackingTests(unittest.TestCase):
         with self.assertRaises(StdinPayloadTooLarge):
             pack_refresh(msgs, model="m", tools=None, tool_choice=None)
 
-    def test_active_loop_too_large_raises_instead_of_truncating(self):
+    def test_oversized_active_loop_is_split_across_parts_instead_of_failing(self):
+        # 15 assistant messages of 30 KB in the active loop: one message cannot
+        # hold them (the turn used to fail with _ActiveLoopTooLarge, Hermes
+        # then compressed the tail it keeps and sometimes stopped at "cannot
+        # compress further"). The newest entries stay in the final part and
+        # the earlier steps ride in the context-only parts before it.
+        msgs = [{"role": "user", "content": "go"}]
+        for i in range(15):
+            msgs.append({"role": "assistant", "content": f"STEP-{i} " + "a" * 30000,
+                         "tool_calls": [_call(f"t{i}", "x", "{}")]})
+            msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "z" * 1000})
+        out = pack_refresh(msgs, model="m", tools=None, tool_choice=None)
+        self.assertGreater(len(out), 2)
+        self._assert_well_formed(out)
+        self.assertIn("go", out[-1])
+        self.assertIn("STEP-14 ", out[-1], "the newest step is in the final part")
+        joined = "\n".join(out)
+        for i in range(15):
+            self.assertIn(f"STEP-{i} ", joined, f"step {i} is kept somewhere in the rebuild")
+
+    def test_oneshot_active_loop_too_large_still_raises(self):
+        # One-shot callers have no seeds to carry the rest of the loop, so the
+        # single message still refuses instead of truncating.
         msgs = [{"role": "user", "content": "go"}]
         for i in range(15):
             msgs.append({"role": "assistant", "content": "a" * 30000,
                          "tool_calls": [_call(f"t{i}", "x", "{}")]})
             msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "z" * 1000})
         with self.assertRaises(StdinPayloadTooLarge):
-            pack_refresh(msgs, model="m", tools=None, tool_choice=None)
+            pack_oneshot(msgs, model="m", tools=None, tool_choice=None)
 
     def test_oneshot_pack_is_single_message_under_limit(self):
         msgs = _big_history(400, 2000, "é") + [{"role": "user", "content": "LATEST ASK"}]

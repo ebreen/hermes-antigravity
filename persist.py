@@ -1172,6 +1172,7 @@ def pack_refresh(
 
     history = [m for m in messages if isinstance(m, dict) and _role(m) != "system"]
     failure: StdinPayloadTooLarge | None = None
+    pruned: list[dict[str, Any]] = history
     for keep in TOOL_RETENTION_STEPS:
         pruned = _prune_tool_results(history, keep)
         try:
@@ -1188,6 +1189,21 @@ def pack_refresh(
                 "result(s) in full; older tool output was cut to a stub", keep,
             )
         return payloads
+    if not single:
+        # Even with every old tool result stubbed the latest request and its
+        # tool loop do not fit one message. Failing the turn hands Hermes a
+        # context_overflow, and its compaction keeps the recent tail (the same
+        # oversized loop), so it can compress twice, stall for minutes, or
+        # stop at "cannot compress further". Split the loop instead: the
+        # newest entries and the request stay in the final part and the
+        # earlier steps ride in the context-only parts before it, exactly as
+        # an oversized resume delta is split (split_delta).
+        logger.warning(
+            "Antigravity rebuild: the active tool loop exceeds agy's %d-byte stdin limit even with "
+            "old tool output stubbed; splitting it across context-only parts",
+            MAX_STDIN_BYTES,
+        )
+        return _pack_split(pruned, prefix, cap, media_sink, spill_active=True)
     assert failure is not None
     raise failure
 
@@ -1238,7 +1254,7 @@ def _pack_single(history: list[dict[str, Any]], prefix: list[str], media_sink: O
 
 
 def _pack_split(history: list[dict[str, Any]], prefix: list[str], cap: int,
-                media_sink: Optional[set]) -> list[str]:
+                media_sink: Optional[set], *, spill_active: bool = False) -> list[str]:
     summaries, older, active, closing = _split_history(history, media_sink)
     capacity = MAX_STDIN_BYTES - _HEADER_RESERVE
 
@@ -1262,8 +1278,10 @@ def _pack_split(history: list[dict[str, Any]], prefix: list[str], cap: int,
     active_pieces = _presplit(active, capacity // 2)
     entries = head_pieces + older_pieces + active_pieces
     final_entries = _fill_from_end(entries, capacity, _joined_len(closing) + 64)
-    # The active loop must sit in the final part.
-    _require_active(len(entries), len(head_pieces) + len(older_pieces))
+    if not spill_active:
+        # The active loop must sit in the final part (one-shot callers have no
+        # seeds to carry the rest of it).
+        _require_active(len(entries), len(head_pieces) + len(older_pieces))
 
     if not entries and _joined_len(prefix) + _joined_len(final_entries) \
             + _joined_len(closing) + 256 < capacity:
