@@ -330,6 +330,67 @@ def test_parallel_tool_calls_with_whitespace_do_not_trigger_early_abort():
     assert len(completion.choices[0].message.tool_calls) == 2
 
 
+def test_trailing_prose_after_tool_calls_keeps_the_turn_alive():
+    # 400 chars of ordinary trailing prose after a valid tool call is dropped
+    # (the tool calls are what matters), but must not abort the turn and
+    # invalidate the persistent conversation: only a fake Tool Result or
+    # multi-kilobyte rambling justifies that.
+    call_json = json.dumps({
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": "{\"command\": \"echo hi\"}"},
+    })
+    prose = "Next I will inspect the file and then run the test suite. " * 8
+    lines = [
+        json.dumps({"event": "init", "conversation_id": "c-prose"}) + "\n",
+        json.dumps({"event": "step_update", "step_update": {
+            "text_delta": f"<tool_call>{call_json}</tool_call>\n\n{prose}"}}) + "\n",
+        json.dumps({"event": "result", "result": {
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 80, "output_tokens": 50, "total_tokens": 130}}}) + "\n",
+    ]
+    proc = _FakeProc(io.StringIO("".join(lines)), poll_val=0)
+    committed = []
+    terminated = []
+    client = SimpleNamespace(
+        _isolated_gemini_dir=None,
+        _cancelled=False,
+        _worker_proc=proc,
+        _terminate_process=lambda p: terminated.append(p),
+        _terminate_worker=lambda: terminated.append(proc),
+        _note_worker_activity=lambda p: None,
+        _set_worker_conversation_id=lambda cid: None,
+        _on_worker_turn_success=lambda *a: committed.append(a),
+        _update_worker_history=lambda m: None,
+        _active_processes=set(),
+        _lock=threading.RLock(),
+    )
+    stream = AntigravityStream(
+        proc=proc,
+        client=client,
+        model="gemini-4-neon-medium",
+        timeout=5.0,
+        tools=[{"type": "function", "function": {"name": "terminal"}}],
+        is_worker=True,
+    )
+    completion = collect_stream_completion(stream)
+    assert completion.choices[0].finish_reason == "tool_calls"
+    assert len(completion.choices[0].message.tool_calls) == 1
+    assert committed, "the turn must commit the persistent conversation"
+    assert not terminated
+
+
+def test_hallucination_tail_threshold_is_multi_kilobyte():
+    from stream import _is_hallucinated_tool_tail
+
+    assert not _is_hallucinated_tool_tail("x" * 400)
+    assert not _is_hallucinated_tool_tail("x" * 4095)
+    assert _is_hallucinated_tool_tail("x" * 4096)
+    assert _is_hallucinated_tool_tail("Tool Result (call_1): fake output")
+    assert _is_hallucinated_tool_tail("", total_chars=5000) is False
+    assert _is_hallucinated_tool_tail("x", total_chars=5000)
+
+
 def test_thinking_flushes_before_first_text_and_closes_to_prevent_interleaving(tmp_path: Path):
     conv_id = "flush-conv"
     db_path = tmp_path / "conversations" / f"{conv_id}.db"

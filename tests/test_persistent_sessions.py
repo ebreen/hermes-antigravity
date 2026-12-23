@@ -462,8 +462,9 @@ class PersistentSessionTests(unittest.TestCase):
         # Chief 18:17 and News 08:17-08:20 (2026-11-21): the model wrote tool
         # arguments Hermes could not repair, so Hermes discarded the reply and
         # sent the same request again. agy's conversation holds that reply.
-        # (The fork now repairs those quote escapes; \q is not one of them.)
-        bad = r"""{"code":"print('C:\qdir')\n"}"""
+        # (The fork now repairs unescaped JSON strings, so this uses a
+        # structural error neither the fork nor Hermes can repair.)
+        bad = r"""{"code": "print(1)", "path": }"""
         frame = "<tool_call>" + json.dumps({"id": "call_9", "type": "function", "function": {
             "name": "execute_code", "arguments": bad}}) + "</tool_call>"
         client = self._client()
@@ -515,7 +516,7 @@ class PersistentSessionTests(unittest.TestCase):
                          "python3 /tmp/curator.py render-native --input-json"
                          " '{\"why\":\"Caveat: this is Berkopec'\\''s report.\"}'")
         self.assertEqual(hermes_stores(self._reply(c1)), self._reply(c1), "Hermes keeps the repair as is")
-        self.assertEqual(len([m for m in repairs.output if "Repaired shell/Python quote escapes" in m]), 1,
+        self.assertEqual(len([m for m in repairs.output if "Repaired invalid JSON escapes" in m]), 1,
                          repairs.output)
         self._assert_resumed(logs)
 
@@ -1144,6 +1145,37 @@ class KwargsForwardingTests(unittest.TestCase):
         for scope, origin in (("s", "background_review"), ("s", "side_question"), ("", "assistant_tool"),
                               (None, "assistant_tool"), ("s", "foreground")):
             self.assertFalse(persist.is_persistent_request(scope, origin))
+
+    def test_sibling_subagent_scopes_are_narrowed_to_each_session(self):
+        # Hermes gives every child of a parent the same sibling scope
+        # (sub_<hash>). Sharing it made siblings share one persistent agy
+        # conversation: 269 lock timeouts and 258 fingerprint-mismatch
+        # refreshes in one 2.5-hour window of the Dec 22 log.
+        from providers import get_provider_profile
+        from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
+
+        profile = get_provider_profile("antigravity-subscription-directsdk")
+        token = set_current_write_origin("assistant_tool")
+        try:
+            _, first = profile.build_api_kwargs_extras(
+                model=MODEL, cache_scope_id="sub_abc123", session_id="20261222_235716_8b4da4")
+            _, second = profile.build_api_kwargs_extras(
+                model=MODEL, cache_scope_id="sub_abc123", session_id="20261222_235716_344296")
+            self.assertEqual(first["_agy_cache_scope"], "sub_abc123:20261222_235716_8b4da4")
+            self.assertEqual(second["_agy_cache_scope"], "sub_abc123:20261222_235716_344296")
+            self.assertNotEqual(first["_agy_cache_scope"], second["_agy_cache_scope"])
+            # The parent's own scope (and a fork scope) is left alone.
+            _, parent = profile.build_api_kwargs_extras(
+                model=MODEL, cache_scope_id="20261222_222224_b7c840", session_id="20261222_222224_b7c840")
+            self.assertEqual(parent["_agy_cache_scope"], "20261222_222224_b7c840")
+            _, fork = profile.build_api_kwargs_extras(
+                model=MODEL, cache_scope_id="20261222_222224_b7c840::tag", session_id="20261222_222224_b7c840")
+            self.assertEqual(fork["_agy_cache_scope"], "20261222_222224_b7c840::tag")
+            # A sibling scope with no session id keeps the old shared key.
+            _, anon = profile.build_api_kwargs_extras(model=MODEL, cache_scope_id="sub_abc123")
+            self.assertEqual(anon["_agy_cache_scope"], "sub_abc123")
+        finally:
+            reset_current_write_origin(token)
 
 
 if __name__ == "__main__":

@@ -52,19 +52,24 @@ logger = logging.getLogger(__name__)
 # Detect when the model forgets to stop after emitting <tool_call> blocks
 # and begins hallucinating fake tool results or runaway trailing prose.
 _HALLUCINATED_TOOL_RESULT_RE = re.compile(
-    r"(?:^|\n)\s*(?:Tool\s+Result|tool_result|Tool\s+Output)\s*[:(\[]",
+    r"(?:^|\n)\s*(?:Tool\s+Result|tool_result|Tool\s+Output)\s*[:([]",
     re.IGNORECASE,
 )
-_MAX_SUPPRESSED_TOOL_TAIL_CHARS = 256
+# Text after the last tool call is dropped either way; only a fake tool result
+# (the regex above) or multi-kilobyte rambling justifies killing the turn and
+# invalidating the persistent conversation. A short trailing note is normal
+# model behaviour (it used to abort at 256 chars and cost a full rebuild).
+_MAX_SUPPRESSED_TOOL_TAIL_CHARS = 4096
 
 
-def _is_hallucinated_tool_tail(tail: str) -> bool:
+def _is_hallucinated_tool_tail(tail: str, total_chars: int | None = None) -> bool:
     stripped = tail.strip()
     if not stripped:
         return False
     if _HALLUCINATED_TOOL_RESULT_RE.search(tail):
         return True
-    return len(stripped) >= _MAX_SUPPRESSED_TOOL_TAIL_CHARS
+    length = total_chars if total_chars is not None else len(stripped)
+    return length >= _MAX_SUPPRESSED_TOOL_TAIL_CHARS
 
 # agy's media pipeline attaches pixels THROUGH a native read: the model calls
 # read_file/view_file on the path referenced as [Image](path) and the CLI then
@@ -1032,15 +1037,17 @@ class AntigravityStream(Iterator[Any]):
         neutralized_text = ""
         hallucinated_tool_tail = False
         suppressed_tail = ""
+        suppressed_tail_chars = 0
         success = False
 
         def _record_suppressed_tail(piece: str) -> bool:
-            nonlocal suppressed_tail
+            nonlocal suppressed_tail, suppressed_tail_chars
             if not piece:
                 return False
-            if len(suppressed_tail) < 2048:
-                suppressed_tail += piece[: 2048 - len(suppressed_tail)]
-            return _is_hallucinated_tool_tail(suppressed_tail)
+            suppressed_tail_chars += len(piece)
+            if len(suppressed_tail) < _MAX_SUPPRESSED_TOOL_TAIL_CHARS:
+                suppressed_tail += piece[: _MAX_SUPPRESSED_TOOL_TAIL_CHARS - len(suppressed_tail)]
+            return _is_hallucinated_tool_tail(suppressed_tail, suppressed_tail_chars)
 
         def _drain_thinking(*, force: bool = False, close_after: bool = False) -> list[str]:
             reader = self._thinking_reader
@@ -1320,7 +1327,7 @@ class AntigravityStream(Iterator[Any]):
                                 logger.warning(
                                     "Antigravity model emitted trailing/hallucinated output after valid tool calls "
                                     "(%d chars); aborting turn early to avoid stall and wasted quota.",
-                                    len(suppressed_tail.strip()),
+                                    suppressed_tail_chars,
                                 )
                                 stop_reason = "hallucinated trailing output after tool calls"
                                 text_buffer = ""

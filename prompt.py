@@ -1378,7 +1378,17 @@ def _extract_tagged_tool_calls(
         try:
             parsed = json.loads(body)
         except Exception:
-            parsed = None
+            # The model writes code into the frame's JSON strings without
+            # escaping it: repair those escapes so the frame still becomes a
+            # call instead of leaking into the reply as plain text.
+            repaired_body = _repair_json_strings(body)
+            if repaired_body is not None:
+                try:
+                    parsed = json.loads(repaired_body)
+                except ValueError:
+                    parsed = None
+                if parsed is not None:
+                    logger.info("Repaired invalid JSON escapes in a <tool_call> block (%d chars)", len(body))
         call = _tool_call_from_object(parsed, len(calls) + 1)
         if call is None:
             text_parts.append(block[start:end])
@@ -1394,57 +1404,155 @@ def _extract_tagged_tool_calls(
     return calls, "\n".join(part.strip() for part in text_parts if part and part.strip()).strip()
 
 
-_JSON_ESCAPES = frozenset('"\\/bfnrtu')
-_SHELL_DQ_QUOTE = "'\"'\"'"  # the shell idiom for ' inside single quotes: '"'"'
+_JSON_SIMPLE_ESCAPES = frozenset('"\\/bfnrt')
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 
 
-def _repair_quote_escapes(arguments: str) -> str | None:
-    """Repair shell or Python quote escapes the model wrote unescaped in JSON.
+def _next_non_ws(text: str, index: int) -> tuple[str, int]:
+    """First non-whitespace character at or after *index*, and its position."""
+    size = len(text)
+    while index < size and text[index] in " \t\r\n":
+        index += 1
+    return (text[index], index) if index < size else ("", size)
 
-    The model sometimes writes a terminal command or Python source into a
-    JSON string without escaping it for JSON: the shell idioms ``'\\''`` and
-    ``'"'"'`` or Python's ``\\'``. ``\\'`` is not a JSON escape and a bare
-    ``"`` ends the string, so the arguments do not parse and Hermes replaces
-    them with ``{}``. Inside JSON strings only, an invalid ``\\'`` becomes an
-    escaped backslash followed by ``'`` and ``'"'"'`` gets its two quotes
-    escaped, so the decoded value is exactly the text the model wrote (the
-    shell or Python still reads it as an apostrophe). Valid escapes such as
-    ``\\\\'`` are copied as they are.
+
+def _looks_like_object_key(text: str, quote_index: int) -> bool:
+    """Whether the string opened at *quote_index* is followed by ``:`` (a key)."""
+    index = quote_index + 1
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == '"':
+            nxt, _ = _next_non_ws(text, index + 1)
+            return nxt == ":"
+        index += 1
+    return False
+
+
+def _string_closes_at(text: str, quote_index: int, stack: list[str]) -> bool:
+    """Whether the raw ``"`` at *quote_index* closes the JSON string it sits in.
+
+    The model writes Python or shell source into a JSON string and leaves
+    some of its quotes unescaped. A raw ``"`` is only the end of the string
+    when what follows can legally follow a JSON string: ``:`` after an object
+    key, ``}`` or ``,`` (then a key) after a value, ``]`` or ``,`` inside an
+    array, or the end of the document. Anything else is content and gets
+    escaped, so the decoded value is exactly the text the model wrote.
+    """
+    char, pos = _next_non_ws(text, quote_index + 1)
+    if not stack:
+        return char == ""
+    context = stack[-1]
+    if context == "key":
+        return char == ":"
+    if context == "value":
+        if char == ",":
+            nxt, npos = _next_non_ws(text, pos + 1)
+            return nxt == '"' and _looks_like_object_key(text, npos)
+        if char == "}":
+            nxt, npos = _next_non_ws(text, pos + 1)
+            if len(stack) == 1:
+                return nxt == ""
+            parent = stack[-2]
+            if parent == "value":
+                if nxt == "}":
+                    return True
+                if nxt == ",":
+                    key, kpos = _next_non_ws(text, npos + 1)
+                    return key == '"' and _looks_like_object_key(text, kpos)
+                return False
+            if parent == "array":
+                return nxt in (",", "]")
+        return False
+    if context == "array":
+        if char == "]":
+            nxt, _ = _next_non_ws(text, pos + 1)
+            if len(stack) == 1:
+                return nxt == ""
+            return nxt in (",", "}", "]")
+        if char == ",":
+            nxt, _ = _next_non_ws(text, pos + 1)
+            return nxt in ('"', "{", "[", "-", "t", "f", "n") or nxt.isdigit()
+        return False
+    return False
+
+
+def _repair_json_strings(arguments: str) -> str | None:
+    """Repair escapes and quotes the model wrote unescaped inside JSON strings.
+
+    The model writes Python or shell source into a JSON string without
+    escaping it for JSON: regex escapes (``\\d``, ``\\s``), Python's ``\\'``,
+    shell idioms (``'\\''``, ``'"'"'``) or raw quotes in code. None of those
+    are valid JSON escapes, so the arguments do not parse and Hermes replaces
+    them with ``{}`` (and then reads the failed call as a truncated reply).
+
+    Only text inside JSON strings is rewritten: an invalid backslash escape
+    becomes an escaped backslash plus its character, a raw ``"`` that cannot
+    close the string (see :func:`_string_closes_at`) is escaped, and raw
+    control characters are escaped. Valid escapes are copied as they are, so
+    the decoded value is exactly the text the model wrote.
 
     Returns the repaired arguments when they parse as JSON, else None.
     Callers try this only after ``json.loads`` of the original has failed.
     """
     out: list[str] = []
+    stack: list[str] = []
     in_string = False
     changed = 0
     index, size = 0, len(arguments)
     while index < size:
         char = arguments[index]
         if not in_string:
-            in_string = char == '"'
+            if char == "{":
+                stack.append("key")
+            elif char == "[":
+                stack.append("array")
+            elif char in "}]":
+                if stack:
+                    stack.pop()
+            elif char == ":":
+                if stack and stack[-1] == "key":
+                    stack[-1] = "value"
+            elif char == ",":
+                if stack and stack[-1] == "value":
+                    stack[-1] = "key"
+            elif char == '"':
+                in_string = True
             out.append(char)
             index += 1
         elif char == "\\":
-            follower = arguments[index + 1 : index + 2]
-            if follower == "'":
-                out.append("\\\\'")
-                changed += 1
-            elif follower and follower in _JSON_ESCAPES:
-                out.append(char + follower)
-            else:
+            if index + 1 >= size:
                 return None
-            index += 2
-        elif arguments.startswith(_SHELL_DQ_QUOTE, index):
-            # A '"' followed by ' cannot close a JSON string, so this only
-            # matches where the original is already invalid.
-            out.append("'\\\"'\\\"'")
+            follower = arguments[index + 1]
+            if follower in _JSON_SIMPLE_ESCAPES:
+                out.append(char + follower)
+                index += 2
+            elif follower == "u" and index + 6 <= size and all(h in _HEX_DIGITS for h in arguments[index + 2 : index + 6]):
+                out.append(arguments[index : index + 6])
+                index += 6
+            else:
+                out.append("\\\\" + follower)
+                changed += 1
+                index += 2
+        elif char == '"':
+            if _string_closes_at(arguments, index, stack):
+                in_string = False
+                out.append(char)
+            else:
+                out.append('\\"')
+                changed += 1
+            index += 1
+        elif ord(char) < 0x20:
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(char, f"\\u{ord(char):04x}"))
             changed += 1
-            index += len(_SHELL_DQ_QUOTE)
+            index += 1
         else:
-            in_string = char != '"'
             out.append(char)
             index += 1
-    if not changed:
+    if in_string or not changed:
         return None
     repaired = "".join(out)
     try:
@@ -1455,7 +1563,7 @@ def _repair_quote_escapes(arguments: str) -> str | None:
 
 
 def _repaired_arguments(name: str, arguments: str) -> str:
-    """``arguments`` unchanged when they parse, else a narrow quote-escape repair.
+    """``arguments`` unchanged when they parse, else repaired JSON escapes.
 
     Anything the repair cannot turn into valid JSON passes through untouched,
     so Hermes' own argument handling still applies to it.
@@ -1465,10 +1573,10 @@ def _repaired_arguments(name: str, arguments: str) -> str:
         return arguments
     except ValueError:
         pass
-    repaired = _repair_quote_escapes(arguments)
+    repaired = _repair_json_strings(arguments)
     if repaired is None:
         return arguments
-    logger.info("Repaired shell/Python quote escapes in %s tool-call arguments (%d chars)",
+    logger.info("Repaired invalid JSON escapes in %s tool-call arguments (%d chars)",
                 name, len(arguments))
     return repaired
 

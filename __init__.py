@@ -106,6 +106,25 @@ def _current_write_origin() -> str:
         return ""
 
 
+_SIBLING_SCOPE_PREFIX = "sub_"
+
+
+def _conversation_scope(scope: str, session_id: Any) -> str:
+    """The scope key this plugin keeps its persistent conversation under.
+
+    Hermes hands every child of one parent the same sibling cache scope
+    (``sub_<hash>``) so siblings share a prefix cache. This plugin keys its
+    persistent agy conversation by that scope, so siblings would share one
+    conversation: each turn waits on the other's lock (30 s, then a one-shot)
+    and each child's history invalidates the other's fingerprints. Give every
+    child its own conversation key from its own session id; the parent's own
+    scope and fork scopes are used as they are.
+    """
+    if scope.startswith(_SIBLING_SCOPE_PREFIX) and isinstance(session_id, str) and session_id.strip():
+        return f"{scope}:{session_id.strip()}"
+    return scope
+
+
 class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
     """Google Antigravity Subscription DirectSDK provider profile."""
 
@@ -147,8 +166,11 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
         ``cache_scope_id`` (the rotation-stable conversation scope) and the
         current write origin decide whether the client keeps a persistent agy
         conversation for this request: only main-agent turns
-        (``assistant_tool``) with a scope do. The client pops both private
-        keys before anything is logged.
+        (``assistant_tool``) with a scope do. Sibling subagents all carry the
+        same Hermes sibling scope, so each child's scope is narrowed to its
+        own session id (:func:`_conversation_scope`) before it becomes the
+        conversation key. The client pops both private keys before anything
+        is logged.
         """
         effort = None
         if isinstance(reasoning_config, dict):
@@ -161,7 +183,7 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
             top_level["reasoning_effort"] = str(effort).strip().lower()
         scope = context.get("cache_scope_id")
         if isinstance(scope, str) and scope.strip():
-            top_level["_agy_cache_scope"] = scope
+            top_level["_agy_cache_scope"] = _conversation_scope(scope.strip(), context.get("session_id"))
             top_level["_agy_write_origin"] = _current_write_origin()
         return {}, top_level
 

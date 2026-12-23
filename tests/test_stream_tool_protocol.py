@@ -738,7 +738,7 @@ def test_shell_quote_idioms_in_terminal_arguments_are_repaired(arguments, comman
     assert json.loads(repaired) == {"command": command}
     assert _curator_payload(command) == payload
     assert [r.getMessage() for r in caplog.records] == [
-        f"Repaired shell/Python quote escapes in terminal tool-call arguments ({len(arguments)} chars)"]
+        f"Repaired invalid JSON escapes in terminal tool-call arguments ({len(arguments)} chars)"]
 
 
 def test_python_quote_escape_in_execute_code_arguments_is_repaired():
@@ -783,11 +783,7 @@ def test_valid_arguments_are_never_changed(value, caplog):
         r"""{\'command\': \'ls\'}""",                           # \' outside any string
         r"""{'command': 'ls'}""",                               # Python dict syntax
         r"""{"command":"echo it\'s""",                          # truncated
-        r"""{"command":"echo it\'s \q"}""",                     # another invalid escape
         r"""{"command":"echo it\'s",}x""",                      # still invalid after the repair
-        r"""{"command":"echo 'it'"'"s'"}""",                    # '"'" without the closing quote
-        r"""{"a": 1, '"'"' : 2}""",                              # the idiom outside a string
-        "{\"code\":\"x = 'Jack\\'s'\n\"}",                       # \' plus a raw newline
         "not json at all",
         "",
     ],
@@ -796,3 +792,41 @@ def test_unrepairable_arguments_pass_through_untouched(arguments, caplog):
     with caplog.at_level(logging.INFO, logger="prompt"):
         assert _args_after_parse(arguments) == arguments
     assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        # Regex and shell escapes the model wrote unescaped in Python/shell code
+        # (161 Invalid \escape and 25 Expecting ',' delimiter failures in the
+        # Dec 22 production log): each decodes to the text the model wrote.
+        (r"""{"code": "m = re.search(r'\d+', s)\nprint(m.group(0))"}""",
+         {"code": "m = re.search(r'\\d+', s)\nprint(m.group(0))"}),
+        (r"""{"command": "grep -E '\s+\d+' f.txt"}""",
+         {"command": r"grep -E '\s+\d+' f.txt"}),
+        (r"""{"command":"echo it\'s \q"}""", {"command": r"echo it\'s \q"}),
+        (r"""{"command":"echo 'it'"'"s'"}""", {"command": """echo 'it'"'"s'"""}),
+        # Python's \' plus a raw newline inside the string.
+        ("{\"code\":\"x = 'Jack\\'s'\\n\"}", {"code": "x = 'Jack\\'s'\n"}),
+        # Unescaped quotes inside the string that cannot close it.
+        (r"""{"code": "print("hi")"}""", {"code": 'print("hi")'}),
+        (r"""{"code": "f("a", "b")"}""", {"code": 'f("a", "b")'}),
+    ],
+)
+def test_invalid_json_escapes_are_repaired(arguments, expected, caplog):
+    with pytest.raises(ValueError):
+        json.loads(arguments)
+    with caplog.at_level(logging.INFO, logger="prompt"):
+        repaired = _args_after_parse(arguments, "execute_code")
+    assert json.loads(repaired) == expected
+
+
+def test_tool_call_frame_with_invalid_inner_json_is_repaired():
+    # The frame body itself is invalid JSON (unescaped inner quotes), which
+    # used to leave the whole block as plain assistant text.
+    raw = ('<tool_call>{"id": "call_1", "type": "function", "function": '
+           '{"name": "execute_code", "arguments": "{"code": "print("hi")"}"}}</tool_call>')
+    calls, text = _parse_tool_block(raw)
+    assert len(calls) == 1, text
+    assert calls[0].function.name == "execute_code"
+    assert json.loads(calls[0].function.arguments) == {"code": 'print("hi")'}
