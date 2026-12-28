@@ -135,6 +135,30 @@ class AuthFileCompatibilityTests(unittest.TestCase):
                 self.assertTrue(marker.exists())
                 self.assertEqual(marker.resolve(), real_marker.resolve())
 
+    def test_isolated_home_creates_164_unified_marker_one_level_up(self):
+        # agy 1.6.4 checks <home>/.gemini/antigravity-unified-session instead of
+        # the -session marker next to the token; missing it falls back to the
+        # legacy token name and reports "not signed in".
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / "antigravity-cli" / UNIFIED_NAME)
+            with patch("process.resolve_real_token_path", return_value=src):
+                _, gemini_dir = setup_isolated_home(tmp)
+                marker = gemini_dir.parent / "antigravity-unified-session"
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.stat().st_size, 0)
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+
+    def test_isolated_home_mirrors_164_unified_marker_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
+            src = _write_token(Path(src_dir) / "antigravity-cli" / UNIFIED_NAME)
+            real_marker = Path(src_dir) / "antigravity-unified-session"
+            real_marker.write_text("", encoding="utf-8")
+            with patch("process.resolve_real_token_path", return_value=src):
+                _, gemini_dir = setup_isolated_home(tmp)
+                marker = gemini_dir.parent / "antigravity-unified-session"
+                self.assertTrue(marker.exists())
+                self.assertEqual(marker.resolve(), real_marker.resolve())
+
     def test_isolated_home_creates_empty_marker_when_real_absent(self):
         # A login that left no marker still gets an isolated marker file
         # (0-byte, 0600) so agy 1.6.2 does not fall back to the legacy name.
@@ -156,17 +180,23 @@ class AuthFileCompatibilityTests(unittest.TestCase):
                         _, gemini_dir = setup_isolated_home(tmp)
                         self.assertFalse((gemini_dir / (name + "-session")).exists())
                         self.assertFalse((gemini_dir / (UNIFIED_NAME + "-session")).exists())
+                        self.assertFalse((gemini_dir.parent / "antigravity-unified-session").exists())
 
     def test_sync_isolated_token_creates_unified_marker(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
-            src = _write_token(Path(src_dir) / UNIFIED_NAME)
-            real_marker = Path(src_dir) / (UNIFIED_NAME + "-session")
+            src = _write_token(Path(src_dir) / "antigravity-cli" / UNIFIED_NAME)
+            real_marker = src.with_name(UNIFIED_NAME + "-session")
             real_marker.write_text("", encoding="utf-8")
+            real_164_marker = Path(src_dir) / "antigravity-unified-session"
+            real_164_marker.write_text("", encoding="utf-8")
             with patch("process.resolve_real_token_path", return_value=src):
                 self.assertTrue(process.sync_isolated_token(tmp))
                 marker = Path(tmp) / ".gemini" / "antigravity-cli" / (UNIFIED_NAME + "-session")
                 self.assertTrue(marker.exists())
                 self.assertEqual(marker.resolve(), real_marker.resolve())
+                marker_164 = Path(tmp) / ".gemini" / "antigravity-unified-session"
+                self.assertTrue(marker_164.exists())
+                self.assertEqual(marker_164.resolve(), real_164_marker.resolve())
 
     def test_new_wins_when_both_exist_in_override(self):
         with tempfile.TemporaryDirectory() as config_dir, tempfile.TemporaryDirectory() as home:

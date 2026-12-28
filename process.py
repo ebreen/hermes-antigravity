@@ -421,23 +421,8 @@ _UNIFIED_TOKEN_NAME = "antigravity-oauth-token-unified"
 _UNIFIED_SESSION_SUFFIX = "-session"
 
 
-def _ensure_unified_session_marker(isolated_gemini_dir: Path, real_token: Path) -> None:
-    """Mirror agy 1.6.2's unified-token session marker into the isolated home.
-
-    agy 1.6.2 only reads ``antigravity-oauth-token-unified`` when the companion
-    marker file ``antigravity-oauth-token-unified-session`` exists next to it
-    (strace of `agy login --status`: it stats the marker, then opens the token;
-    without the marker it falls back to the legacy ``antigravity-oauth-token``
-    and reports "not signed in" even though the unified token is present).
-    The marker is a 0-byte file agy creates at login, so mirror the real one
-    when it exists and otherwise create an empty 0600 file in the isolated
-    home. Only applies to the unified basename; older agy versions use other
-    names and need no marker.
-    """
-    if real_token.name != _UNIFIED_TOKEN_NAME:
-        return
-    real_marker = real_token.with_name(real_token.name + _UNIFIED_SESSION_SUFFIX)
-    isolated_marker = isolated_gemini_dir / (real_token.name + _UNIFIED_SESSION_SUFFIX)
+def _mirror_or_create_marker(real_marker: Path, isolated_marker: Path) -> None:
+    """Point an isolated marker at the real one, or create an empty 0600 file."""
     try:
         if isolated_marker.is_symlink():
             if _is_existing_file(real_marker) and isolated_marker.resolve() == real_marker.resolve():
@@ -458,6 +443,34 @@ def _ensure_unified_session_marker(isolated_gemini_dir: Path, real_token: Path) 
             os.close(fd)
     except OSError:
         return
+
+
+def _ensure_unified_session_marker(isolated_gemini_dir: Path, real_token: Path) -> None:
+    """Mirror agy's unified-token session marker into the isolated home.
+
+    agy 1.6.2/1.6.3 only read ``antigravity-oauth-token-unified`` when the
+    companion marker file ``antigravity-oauth-token-unified-session`` exists
+    next to it (strace of `agy login --status`: it stats the marker, then
+    opens the token; without the marker it falls back to the legacy
+    ``antigravity-oauth-token`` and reports "not signed in" even though the
+    unified token is present). agy 1.6.4 (strace 2026-12-28) checks a
+    different marker, ``$HOME/.gemini/antigravity-unified-session`` one level
+    up, and with it missing falls back to the legacy token name the same way.
+    The marker is a 0-byte file agy creates at login, so mirror the real one
+    when it exists and otherwise create an empty 0600 file in the isolated
+    home. Both locations are maintained so every agy version finds the token.
+    Only applies to the unified basename; older agy versions use other names
+    and need no marker.
+    """
+    if real_token.name != _UNIFIED_TOKEN_NAME:
+        return
+    real_marker = real_token.with_name(real_token.name + _UNIFIED_SESSION_SUFFIX)
+    isolated_marker = isolated_gemini_dir / (real_token.name + _UNIFIED_SESSION_SUFFIX)
+    _mirror_or_create_marker(real_marker, isolated_marker)
+    # agy 1.6.4 moved the marker to <gemini>/antigravity-unified-session.
+    real_new_marker = real_token.parent.parent / "antigravity-unified-session"
+    isolated_new_marker = isolated_gemini_dir.parent / "antigravity-unified-session"
+    _mirror_or_create_marker(real_new_marker, isolated_new_marker)
 
 
 def sync_isolated_token(isolated_home: str | Path) -> bool:
