@@ -982,6 +982,8 @@ class StoreTests(unittest.TestCase):
         new_log = self._touch(g / "log" / "cli-20261120_000000.log", age=3600)
         old_pb = self._touch(g / "implicit" / "e1.pb", age=15 * day)
         new_pb = self._touch(g / "implicit" / "e2.pb", age=day)
+        old_tok_tmp = self._touch(g / "antigravity-oauth-token.tmp-2231705389", age=7200)
+        new_tok_tmp = self._touch(g / "antigravity-oauth-token.tmp-9999999999", age=30)
         idle_lock = self._touch(self.store.lock_path("gonekey"), age=2 * day)
         live_lock = self._touch(self.store.lock_path("livekey"), age=20 * day)
         held_lock = self._touch(self.store.lock_path("heldkey"), age=2 * day)
@@ -992,9 +994,9 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(self.store.gc(), 0)
         finally:
             holder.release()
-        for kept in (live_db, live_brain, fresh_db, brain_only_file, new_log, new_pb, live_lock, held_lock):
+        for kept in (live_db, live_brain, fresh_db, brain_only_file, new_log, new_pb, new_tok_tmp, live_lock, held_lock):
             self.assertTrue(kept.exists(), kept)
-        for gone in (orphan_db, orphan_brain.parent, old_log, old_pb, idle_lock):
+        for gone in (orphan_db, orphan_brain.parent, old_log, old_pb, old_tok_tmp, idle_lock):
             self.assertFalse(gone.exists(), gone)
 
     def test_gc_of_an_old_record_removes_its_brain_directory(self):

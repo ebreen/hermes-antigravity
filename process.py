@@ -419,6 +419,57 @@ def resolve_real_token_path() -> Path | None:
 
 _UNIFIED_TOKEN_NAME = "antigravity-oauth-token-unified"
 _UNIFIED_SESSION_SUFFIX = "-session"
+_KEYRING_UNAVAILABLE_GLOB = "*-keyring-unavailable"
+
+
+def clear_isolated_keyring_unavailable(isolated_home: str | Path) -> list[str]:
+    """Clear agy's keyring-timeout markers from an isolated home when auth is keyring-only.
+
+    When a keyring call times out (e.g. ``Keyring SaveToken timed out after 5s``
+    under host load), agy writes ``cache/<prefix>-keyring-unavailable`` inside
+    its ``HOME`` and skips the OS keyring for the next hour, falling back to
+    file-based token storage. When no file-based token exists on the host
+    (``resolve_real_token_path() is None`` and ``ANTIGRAVITY_CONFIG_DIR`` is
+    unset), there is no token file to fall back to, so every subsequent agy
+    spawn in that isolated home fails immediately with ``Print mode: silent
+    auth failed`` / ``Error: authentication required`` until the marker expires.
+
+    File-based auth hosts keep the marker so agy continues skipping an absent
+    or wedged keyring instead of paying a 15s timeout per spawn. Never touches
+    the user's real ``~/.gemini/antigravity-cli`` and never follows or unlinks
+    symlinks.
+    """
+    if os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        return []
+    if resolve_real_token_path() is not None:
+        return []
+    isolated_gemini_dir = Path(isolated_home) / ".gemini" / "antigravity-cli"
+    real_gemini_dir = Path.home() / ".gemini" / "antigravity-cli"
+    with contextlib.suppress(OSError):
+        if isolated_gemini_dir.resolve() == real_gemini_dir.resolve():
+            return []
+    cache_dir = isolated_gemini_dir / "cache"
+    try:
+        if not cache_dir.is_dir() or cache_dir.is_symlink():
+            return []
+        entries = list(cache_dir.glob(_KEYRING_UNAVAILABLE_GLOB))
+    except OSError:
+        return []
+    removed: list[str] = []
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            entry.unlink()
+            removed.append(entry.name)
+            logger.warning(
+                "Cleared stale agy keyring-unavailable marker %s in isolated home "
+                "(keyring-only auth; no file-based OAuth token exists).",
+                entry,
+            )
+        except OSError:
+            continue
+    return removed
 
 
 def _mirror_or_create_marker(real_marker: Path, isolated_marker: Path) -> None:
@@ -486,6 +537,7 @@ def sync_isolated_token(isolated_home: str | Path) -> bool:
     """
     real_token = resolve_real_token_path()
     if not real_token or not _is_existing_file(real_token):
+        clear_isolated_keyring_unavailable(isolated_home)
         return False
     real_token = Path(real_token)
     isolated_gemini_dir = Path(isolated_home) / ".gemini" / "antigravity-cli"
@@ -994,6 +1046,8 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                     with contextlib.suppress(OSError):
                         shutil.copy2(real_token, isolated_token)
         _ensure_unified_session_marker(isolated_gemini_dir, Path(real_token))
+    else:
+        clear_isolated_keyring_unavailable(isolated_home)
 
     _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir

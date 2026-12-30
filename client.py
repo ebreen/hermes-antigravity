@@ -132,13 +132,15 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 300.0
 
-# agy prints these when its token source cannot be built — the signature of
-# OAuth contention with ANOTHER agy session on the same Google account (each
-# process refreshes the shared token; the loser logs this and produces no
-# result). Observed verbatim in isolated-home cli logs, 2026-11-11.
+# agy prints these when its token source cannot be built: either OAuth
+# contention with ANOTHER agy session on the same Google account (observed
+# 2026-11-11), or a transient keyring timeout / stale keyring-unavailable
+# marker causing print-mode silent auth to abort (observed 2026-12-30).
 _AUTH_CONTENTION_SIGNATURES = (
     "not logged into antigravity",
     "error getting token source",
+    "authentication required",
+    "authentication failed or timed out",
 )
 
 

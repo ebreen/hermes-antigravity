@@ -100,6 +100,86 @@ class SyncIsolatedTokenTests(unittest.TestCase):
         with patch.object(agy_process, "resolve_real_token_path", return_value=None):
             self.assertFalse(agy_process.sync_isolated_token(home))
 
+    def test_keyring_only_clears_stale_keyring_unavailable_markers(self):
+        home = self._isolated()
+        cache = home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        marker = cache / "antigravity-keyring-unavailable"
+        marker.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        prefixed = cache / "jetski-standalone-keyring-unavailable"
+        prefixed.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        keep = cache / "onboarding.json"
+        keep.write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTIGRAVITY_CONFIG_DIR", None)
+            with patch.object(agy_process, "resolve_real_token_path", return_value=None):
+                self.assertFalse(agy_process.sync_isolated_token(home))
+        self.assertFalse(marker.exists())
+        self.assertFalse(prefixed.exists())
+        self.assertTrue(keep.exists())
+
+    def test_setup_isolated_home_clears_keyring_unavailable_when_keyring_only(self):
+        cwd = Path(self.tmp.name) / "reused_cwd"
+        cache = cwd / "home" / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        marker = cache / "antigravity-keyring-unavailable"
+        marker.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=False), patch("process._link_macos_keychains"):
+            os.environ.pop("ANTIGRAVITY_CONFIG_DIR", None)
+            with patch.object(agy_process, "resolve_real_token_path", return_value=None):
+                agy_process.setup_isolated_home(cwd)
+        self.assertFalse(marker.exists())
+
+    def test_file_token_mode_preserves_keyring_unavailable_marker(self):
+        home = self._isolated()
+        cache = home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        marker = cache / "antigravity-keyring-unavailable"
+        marker.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        with patch.object(agy_process, "resolve_real_token_path", return_value=self.real_token):
+            self.assertTrue(agy_process.sync_isolated_token(home))
+        self.assertTrue(marker.exists())
+
+    def test_explicit_config_dir_preserves_keyring_unavailable_marker(self):
+        home = self._isolated()
+        cache = home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        marker = cache / "antigravity-keyring-unavailable"
+        marker.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        with patch.dict(os.environ, {"ANTIGRAVITY_CONFIG_DIR": str(self.real_dir)}), patch.object(
+            agy_process, "resolve_real_token_path", return_value=None
+        ):
+            self.assertFalse(agy_process.sync_isolated_token(home))
+        self.assertTrue(marker.exists())
+
+    def test_keyring_marker_cleanup_never_follows_or_unlinks_symlinks(self):
+        home = self._isolated()
+        cache = home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        outside = Path(self.tmp.name) / "outside-sentinel"
+        outside.write_text("keep", encoding="utf-8")
+        link = cache / "evil-keyring-unavailable"
+        os.symlink(outside, link)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTIGRAVITY_CONFIG_DIR", None)
+            with patch.object(agy_process, "resolve_real_token_path", return_value=None):
+                agy_process.sync_isolated_token(home)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.exists())
+
+    def test_keyring_marker_cleanup_never_touches_real_user_home(self):
+        fake_home = Path(self.tmp.name) / "real_user_home"
+        cache = fake_home / ".gemini" / "antigravity-cli" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        marker = cache / "antigravity-keyring-unavailable"
+        marker.write_text("2026-12-30T17:29:33Z", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=False), patch.object(
+            Path, "home", return_value=fake_home
+        ), patch.object(agy_process, "resolve_real_token_path", return_value=None):
+            os.environ.pop("ANTIGRAVITY_CONFIG_DIR", None)
+            agy_process.clear_isolated_keyring_unavailable(fake_home)
+        self.assertTrue(marker.exists())
+
 
 class _FakeDrainer:
     def __init__(self, tail: str):
@@ -140,12 +220,14 @@ class EmptyNoResultTests(unittest.TestCase):
 
 class AuthContentionDetectionTests(unittest.TestCase):
     def test_signature_detected(self):
-        proc = SimpleNamespace(
-            _stderr_drainer=_FakeDrainer(
-                "E errorreport error getting token source: You are not logged into Antigravity."
-            )
-        )
-        self.assertTrue(_stderr_shows_auth_contention(proc))
+        for msg in (
+            "E errorreport error getting token source: You are not logged into Antigravity.",
+            "Error: authentication required. Run 'agy' to log in, then retry.",
+            "error: authentication failed or timed out",
+        ):
+            with self.subTest(msg=msg):
+                proc = SimpleNamespace(_stderr_drainer=_FakeDrainer(msg))
+                self.assertTrue(_stderr_shows_auth_contention(proc))
 
     def test_benign_stderr_not_flagged(self):
         proc = SimpleNamespace(_stderr_drainer=_FakeDrainer("I printmode Print mode: slash command expansion disabled"))

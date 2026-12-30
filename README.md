@@ -198,7 +198,7 @@ cleanup runs on a dedicated daemon thread.
 
 Footprint is ~14 MB per live session (conversation DBs and logs). Nothing persists on disk after close, and nothing is created server-side beyond the account's normal conversations.
 
-Multiple agy sessions on one account contend for the shared OAuth token: whoever refreshed last wins, and the loser logs "You are not logged into Antigravity" / "error getting token source" and produces no result. The plugin re-syncs the isolated token before every spawn and retries a turn once when the exact contention signature appears. Concurrent cascades are serialized server-side by subscription capacity: a second simultaneous session can surface a 503 "No capacity available" until the first turn finishes.
+Multiple agy sessions on one account contend for the shared OAuth token: whoever refreshed last wins, and the loser logs "You are not logged into Antigravity" / "error getting token source" and produces no result. On keyring-only hosts, a transient keyring timeout (e.g. `Keyring SaveToken timed out after 5s`) also makes `agy` write `cache/*-keyring-unavailable` inside the isolated home and skip the keyring for 60 minutes, causing every spawn to abort with `authentication required` / `authentication failed or timed out`. The plugin re-syncs the isolated token (or clears stale `*-keyring-unavailable` markers when no file-based token exists) before every spawn and retries a turn once when these auth-failure signatures appear. Concurrent cascades are serialized server-side by subscription capacity: a second simultaneous session can surface a 503 "No capacity available" until the first turn finishes.
 
 ---
 

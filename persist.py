@@ -387,6 +387,7 @@ class PersistStore:
         expire(self.gemini_dir / "log", "cli-*.log", LOG_MAX_AGE_SECONDS)
         expire(self.gemini_dir / "implicit", "*.pb", RECORD_MAX_AGE_SECONDS)
         expire(self.gemini_dir / "crashes", "*", RECORD_MAX_AGE_SECONDS)
+        expire(self.gemini_dir, "*-oauth-token*.tmp-*", 3600)
 
         orphans: set[str] = set()
         for entry in (self.gemini_dir / "conversations").glob("*.db"):
