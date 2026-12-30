@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import logging
 import os
+import queue
 import re
 import shutil
 import signal
@@ -200,6 +201,85 @@ def _pdeathsig_preexec(parent_pid: int) -> Any:
             pass
 
     return _set_pdeathsig
+
+
+_REAL_POPEN = subprocess.Popen
+
+
+class _PersistentProcessSpawner:
+    """Single long-lived daemon thread that performs Linux subprocess spawns.
+
+    On Linux, PR_SET_PDEATHSIG fires when the spawning *thread* exits, not when
+    the parent process exits. Hermes runs each streaming API call on a fresh
+    short-lived worker thread (``Thread-N (_run)``), so spawning a persistent
+    ``agy`` worker directly on that thread caused the kernel to SIGKILL it the
+    moment the request thread returned, defeating worker reuse on every single
+    turn. Dispatching real ``subprocess.Popen`` calls through one long-lived
+    daemon thread keeps every child alive across request threads while still
+    reaping all children via PR_SET_PDEATHSIG if the hosting process dies.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[tuple[Any, tuple[Any, ...], dict[str, Any], list[Any], threading.Event]] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._pid: int | None = None
+
+    def _ensure_started(self) -> None:
+        pid = os.getpid()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive() and self._pid == pid:
+                return
+            if self._pid != pid:
+                # Fresh queue after os.fork() so we never share a stale pipe/lock.
+                self._queue = queue.Queue()
+            self._pid = pid
+            self._thread = threading.Thread(
+                target=self._run,
+                name="agy-proc-spawner",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run(self) -> None:
+        q = self._queue
+        while True:
+            popen_cls, args, kwargs, box, done = q.get()
+            try:
+                box.append((True, popen_cls(*args, **kwargs)))
+            except BaseException as exc:
+                box.append((False, exc))
+            finally:
+                done.set()
+
+    def spawn(self, popen_cls: Any, *args: Any, **kwargs: Any) -> Any:
+        self._ensure_started()
+        box: list[Any] = []
+        done = threading.Event()
+        self._queue.put((popen_cls, args, kwargs, box, done))
+        done.wait()
+        ok, value = box[0]
+        if not ok:
+            raise value
+        return value
+
+
+_PROCESS_SPAWNER = _PersistentProcessSpawner()
+
+
+def spawn_in_process_group(cmd: Any, *, popen_cls: Any = None, **popen_kwargs: Any) -> Any:
+    """Spawn *cmd* in its own process group, safe across short-lived caller threads.
+
+    Passes ``_own_process_group()`` kwargs. On Linux, real ``subprocess.Popen``
+    spawns are routed through ``_PROCESS_SPAWNER`` so PR_SET_PDEATHSIG stays
+    bound to a process-lifetime thread rather than an ephemeral request thread.
+    Mocked ``popen_cls`` values run inline so unit tests keep direct call stacks.
+    """
+    cls = _REAL_POPEN if popen_cls is None else popen_cls
+    kwargs = {**popen_kwargs, **_own_process_group()}
+    if sys.platform == "linux" and cls is _REAL_POPEN:
+        return _PROCESS_SPAWNER.spawn(cls, cmd, **kwargs)
+    return cls(cmd, **kwargs)
 
 
 # Processes this host owns, so a normal interpreter exit never orphans agy

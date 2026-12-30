@@ -48,6 +48,7 @@ try:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        spawn_in_process_group,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -97,6 +98,7 @@ except ImportError:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        spawn_in_process_group,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -953,8 +955,9 @@ class AntigravityClient:
             if effort:
                 cmd_args.extend(["--effort", effort])
 
-            proc = subprocess.Popen(
+            proc = spawn_in_process_group(
                 cmd_args,
+                popen_cls=subprocess.Popen,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -964,7 +967,6 @@ class AntigravityClient:
                 bufsize=1,
                 cwd=self._cwd,
                 env=self._child_env(),
-                **_own_process_group(),
             )
             start_stderr_drainer(proc)
             self._worker_proc = proc
@@ -1037,8 +1039,9 @@ class AntigravityClient:
         with self._lock:
             self._raise_if_cancelled()
             sync_isolated_token(self._isolated_home)
-            proc = subprocess.Popen(
+            proc = spawn_in_process_group(
                 cmd_args,
+                popen_cls=subprocess.Popen,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1048,7 +1051,6 @@ class AntigravityClient:
                 bufsize=1,
                 cwd=self._cwd,
                 env=self._child_env(),
-                **_own_process_group(),
             )
             self._active_processes.add(proc)
             register_tracked_process(proc)

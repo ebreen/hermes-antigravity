@@ -56,6 +56,7 @@ try:
         build_child_env,
         read_media_rules,
         register_tracked_process,
+        spawn_in_process_group,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -88,6 +89,7 @@ except ImportError:
         build_child_env,
         read_media_rules,
         register_tracked_process,
+        spawn_in_process_group,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -197,6 +199,132 @@ class _Worker:
 
 _REGISTRY: dict[tuple[str, str], _Worker] = {}
 _REGISTRY_LOCK = threading.Lock()
+
+_REAL_POPEN = subprocess.Popen
+_STANDBY_TTL_SECONDS = 240.0
+_MAX_STANDBY_WORKERS = 2
+
+
+class _StandbyEntry:
+    def __init__(self, key: tuple[str, str, str | None, tuple[str, ...]], worker: _Worker,
+                 created_at: float) -> None:
+        self.key = key
+        self.worker = worker
+        self.created_at = created_at
+        self.timer: threading.Timer | None = None
+
+
+_STANDBY_LOCK = threading.Lock()
+_STANDBY_POOL: dict[tuple[str, str, str | None, tuple[str, ...]], _StandbyEntry] = {}
+_STANDBY_INFLIGHT: set[tuple[str, str, str | None, tuple[str, ...]]] = set()
+
+
+def _standby_enabled(cmd: list[str]) -> bool:
+    raw = os.environ.get("ANTIGRAVITY_PREWARM_STANDBY", "1").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if subprocess.Popen is not _REAL_POPEN:
+        return False
+    if not cmd or os.path.basename(str(cmd[0])).lower() not in {"agy", "agy.exe"}:
+        return False
+    return True
+
+
+def _reap_standby(entry: _StandbyEntry) -> None:
+    with _STANDBY_LOCK:
+        if _STANDBY_POOL.get(entry.key) is not entry:
+            return
+        _STANDBY_POOL.pop(entry.key, None)
+    entry.timer = None
+    logger.debug("Terminating idle standby agy worker pid=%s", getattr(entry.worker.proc, "pid", None))
+    terminate_process(entry.worker.proc)
+
+
+def _claim_standby(key: tuple[str, str, str | None, tuple[str, ...]],
+                   required_rules: frozenset[str]) -> _Worker | None:
+    with _STANDBY_LOCK:
+        entry = _STANDBY_POOL.pop(key, None)
+    if entry is None:
+        return None
+    if entry.timer is not None:
+        entry.timer.cancel()
+        entry.timer = None
+    worker = entry.worker
+    age = time.monotonic() - entry.created_at
+    if worker.alive() and age < _STANDBY_TTL_SECONDS and required_rules <= worker.media_rules:
+        return worker
+    terminate_process(worker.proc)
+    return None
+
+
+def _schedule_standby_refill(store: PersistStore, cmd: list[str], model: str,
+                             effort: str | None, idle_seconds: float) -> None:
+    if not _standby_enabled(cmd) or idle_seconds <= 0:
+        return
+    key = (str(store.root), model, effort, tuple(cmd))
+    with _STANDBY_LOCK:
+        existing = _STANDBY_POOL.get(key)
+        if (existing is not None and existing.worker.alive()
+                and (time.monotonic() - existing.created_at) < _STANDBY_TTL_SECONDS * 0.75):
+            return
+        if key in _STANDBY_INFLIGHT:
+            return
+        _STANDBY_INFLIGHT.add(key)
+
+    def _refill() -> None:
+        try:
+            time.sleep(0.2)
+            if not _standby_enabled(cmd):
+                return
+            store.ensure()
+            sync_isolated_token(store.home)
+            proc = spawn_in_process_group(
+                list(cmd),
+                popen_cls=subprocess.Popen,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=str(store.workspace),
+                env=build_child_env(store.home),
+            )
+            start_stderr_drainer(proc)
+            register_tracked_process(proc)
+            worker = _Worker(proc, model, effort, read_media_rules(store.gemini_dir), None)
+            entry = _StandbyEntry(key, worker, time.monotonic())
+            ttl = min(float(idle_seconds), _STANDBY_TTL_SECONDS)
+            timer = threading.Timer(ttl, _reap_standby, args=(entry,))
+            timer.daemon = True
+            entry.timer = timer
+            evicted: list[_StandbyEntry] = []
+            with _STANDBY_LOCK:
+                prev = _STANDBY_POOL.pop(key, None)
+                if prev is not None:
+                    evicted.append(prev)
+                _STANDBY_POOL[key] = entry
+                while len(_STANDBY_POOL) > _MAX_STANDBY_WORKERS:
+                    oldest_key = next(iter(_STANDBY_POOL))
+                    old = _STANDBY_POOL.pop(oldest_key)
+                    evicted.append(old)
+            timer.start()
+            for old_entry in evicted:
+                if old_entry.timer is not None:
+                    old_entry.timer.cancel()
+                terminate_process(old_entry.worker.proc)
+            logger.debug("Pre-warmed standby agy worker pid=%s model=%s effort=%s",
+                         getattr(proc, "pid", None), model, effort)
+        except Exception:
+            logger.debug("Standby agy pre-warm skipped", exc_info=True)
+        finally:
+            with _STANDBY_LOCK:
+                _STANDBY_INFLIGHT.discard(key)
+
+    threading.Thread(target=_refill, name="agy-standby-prewarm", daemon=True).start()
 
 
 def _registered(key: tuple[str, str]) -> _Worker | None:
@@ -515,7 +643,6 @@ class PersistentTurn:
     def spawn(self, conversation_id: str | None) -> _Worker:
         _kill_worker(self._registry_key, _registered(self._registry_key))
         client = self._client
-        sync_isolated_token(self._store.home)
         cmd = [client._command, "--input-format", "stream-json", *client._args]
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
@@ -523,8 +650,23 @@ class PersistentTurn:
             cmd.extend(["--model", self._model])
         if self._effort:
             cmd.extend(["--effort", self._effort])
-        proc = subprocess.Popen(
+        if conversation_id is None:
+            key = (str(self._store.root), self._model, self._effort, tuple(cmd))
+            claimed = _claim_standby(key, read_media_rules(self._store.gemini_dir))
+            if claimed is not None:
+                with _REGISTRY_LOCK:
+                    _REGISTRY[self._registry_key] = claimed
+                self.worker = claimed
+                _arm_idle_timer(self._store, self._registry_key, claimed, self._idle_seconds)
+                logger.info("Claimed pre-warmed standby agy worker pid=%s",
+                            getattr(claimed.proc, "pid", None))
+                _schedule_standby_refill(self._store, cmd, self._model, self._effort,
+                                         self._idle_seconds)
+                return claimed
+        sync_isolated_token(self._store.home)
+        proc = spawn_in_process_group(
             cmd,
+            popen_cls=subprocess.Popen,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -534,7 +676,6 @@ class PersistentTurn:
             bufsize=1,
             cwd=str(self._store.workspace),
             env=build_child_env(self._store.home),
-            **_own_process_group(),
         )
         start_stderr_drainer(proc)
         register_tracked_process(proc)
@@ -546,6 +687,9 @@ class PersistentTurn:
         # A death date from birth, as for the per-client worker: a turn that
         # never completes must not leave the process running forever.
         _arm_idle_timer(self._store, self._registry_key, worker, self._idle_seconds)
+        if conversation_id is None:
+            _schedule_standby_refill(self._store, cmd, self._model, self._effort,
+                                     self._idle_seconds)
         return worker
 
     def write(self, payload: str, deadline: float) -> list[str]:
